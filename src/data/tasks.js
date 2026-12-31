@@ -443,8 +443,127 @@ const MONTHS = Object.freeze({
   dec: 11,
 });
 
+const MONTH_SHORT_NAMES = Object.freeze([
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'May',
+  'Jun',
+  'Jul',
+  'Aug',
+  'Sep',
+  'Oct',
+  'Nov',
+  'Dec',
+]);
+
+const WEEKDAY_SHORT_NAMES = Object.freeze([
+  'Sun',
+  'Mon',
+  'Tue',
+  'Wed',
+  'Thu',
+  'Fri',
+  'Sat',
+]);
+
 function padTwo(num) {
   return String(num).padStart(2, '0');
+}
+
+/**
+ * Validate a strict calendar date key ("YYYY-MM-DD") and reject impossible dates
+ * such as "2026-02-31".
+ */
+export function isValidDateKey(dateKey) {
+  if (typeof dateKey !== 'string') return false;
+  const match = dateKey.trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const probe = new Date(Date.UTC(year, month - 1, day));
+  return (
+    probe.getUTCFullYear() === year &&
+    probe.getUTCMonth() === month - 1 &&
+    probe.getUTCDate() === day
+  );
+}
+
+/**
+ * Convert a task date label (legacy "Fri 18 Dec", "18 Dec 2026", or ISO "2026-12-18")
+ * into a canonical calendar date key ("YYYY-MM-DD"), or null if invalid.
+ */
+export function parseTaskDateKey(dateLabel) {
+  if (!dateLabel || typeof dateLabel !== 'string') return null;
+  const trimmed = dateLabel.trim();
+
+  // ISO date-only or ISO timestamp prefix
+  const isoMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})(?:$|[T\s])/);
+  if (isoMatch) {
+    const key = `${isoMatch[1]}-${isoMatch[2]}-${isoMatch[3]}`;
+    return isValidDateKey(key) ? key : null;
+  }
+
+  // Excel label such as "Fri 18 Dec" or "18 Dec 2026"
+  const labelMatch = trimmed.match(
+    /^(?:[A-Za-z]+\s+)?(\d{1,2})\s+([A-Za-z]+)(?:\s+(\d{4}))?$/
+  );
+  if (!labelMatch) return null;
+
+  const dayOfMonth = Number(labelMatch[1]);
+  const monthIndex = MONTHS[labelMatch[2].slice(0, 3).toLowerCase()];
+  const year = labelMatch[3] ? Number(labelMatch[3]) : TASK_SOURCE_METADATA.scheduleYear;
+  if (
+    monthIndex === undefined ||
+    Number.isNaN(dayOfMonth) ||
+    dayOfMonth < 1 ||
+    dayOfMonth > 31 ||
+    Number.isNaN(year)
+  ) {
+    return null;
+  }
+
+  const key = `${year}-${padTwo(monthIndex + 1)}-${padTwo(dayOfMonth)}`;
+  return isValidDateKey(key) ? key : null;
+}
+
+/**
+ * Format a canonical "YYYY-MM-DD" date key into a human-readable label that
+ * preserves the year unambiguously (e.g. "Fri 18 Dec 2026" / "Fri 01 Jan 2027").
+ */
+export function formatTaskDateLabel(dateKey) {
+  if (!isValidDateKey(dateKey)) return null;
+  const [year, month, day] = dateKey.trim().split('-').map(Number);
+  const utcDate = new Date(Date.UTC(year, month - 1, day));
+  const weekday = WEEKDAY_SHORT_NAMES[utcDate.getUTCDay()];
+  const monthName = MONTH_SHORT_NAMES[month - 1];
+  return `${weekday} ${padTwo(day)} ${monthName} ${year}`;
+}
+
+/**
+ * Calculate inclusive calendar-day duration between two valid date keys/labels
+ * matching the existing project convention (same day => "1 day", 2 days => "2 days").
+ */
+export function calculateInclusiveDuration(startInput, endInput) {
+  const startKey = parseTaskDateKey(startInput);
+  const endKey = parseTaskDateKey(endInput);
+  if (!startKey || !endKey) return null;
+
+  const [sy, sm, sd] = startKey.split('-').map(Number);
+  const [ey, em, ed] = endKey.split('-').map(Number);
+  const startUtc = Date.UTC(sy, sm - 1, sd);
+  const endUtc = Date.UTC(ey, em - 1, ed);
+  const diffDays = Math.round((endUtc - startUtc) / 86400000);
+  if (diffDays < 0) return null;
+
+  const days = diffDays + 1;
+  return {
+    days,
+    label: days === 1 ? '1 day' : `${days} days`,
+  };
 }
 
 /**
@@ -467,39 +586,82 @@ export function getTodayDateKeyIST(referenceDate = new Date()) {
 }
 
 /**
- * Parse a task date label (e.g. "Fri 18 Dec", "18 Dec 2026", or "2026-12-18")
- * into a canonical calendar date key ("YYYY-MM-DD").
+ * Parse a task dependency string (e.g. "F1", "F1, F2", "—", "all") into
+ * clean dependency tokens. Returns { isAll, tokens }.
  */
-export function parseTaskDateKey(dateLabel) {
-  if (!dateLabel || typeof dateLabel !== 'string') return null;
-  const trimmed = dateLabel.trim();
-
-  // ISO date-only or ISO timestamp prefix
-  const isoMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})(?:$|[T\s])/);
-  if (isoMatch) {
-    return `${isoMatch[1]}-${isoMatch[2]}-${isoMatch[3]}`;
+export function parseDependencyTokens(dependenciesValue) {
+  if (!dependenciesValue || typeof dependenciesValue !== 'string') {
+    return { isAll: false, tokens: [] };
   }
 
-  // Excel label such as "Fri 18 Dec" or "18 Dec 2026"
-  const labelMatch = trimmed.match(
-    /^(?:[A-Za-z]+\s+)?(\d{1,2})\s+([A-Za-z]+)(?:\s+(\d{4}))?$/
-  );
-  if (!labelMatch) return null;
-
-  const dayOfMonth = Number(labelMatch[1]);
-  const monthIndex = MONTHS[labelMatch[2].slice(0, 3).toLowerCase()];
-  const year = labelMatch[3] ? Number(labelMatch[3]) : TASK_SOURCE_METADATA.scheduleYear;
-  if (
-    monthIndex === undefined ||
-    Number.isNaN(dayOfMonth) ||
-    dayOfMonth < 1 ||
-    dayOfMonth > 31 ||
-    Number.isNaN(year)
-  ) {
-    return null;
+  const trimmed = dependenciesValue.trim();
+  if (!trimmed || trimmed === '—' || trimmed === '-' || trimmed.toLowerCase() === 'none') {
+    return { isAll: false, tokens: [] };
   }
 
-  return `${year}-${padTwo(monthIndex + 1)}-${padTwo(dayOfMonth)}`;
+  const rawTokens = trimmed
+    .split(/[,;+/]+/)
+    .map((part) => part.trim())
+    .filter((part) => part && part !== '—' && part !== '-' && part.toLowerCase() !== 'none');
+
+  if (rawTokens.some((tok) => tok.toLowerCase() === 'all')) {
+    return { isAll: true, tokens: [] };
+  }
+
+  return {
+    isAll: false,
+    tokens: Array.from(new Set(rawTokens)),
+  };
+}
+
+/**
+ * Detect whether adding/updating edges for `taskId -> dependencyIds` creates
+ * a self-dependency or cycle in the existing task dependency graph.
+ */
+export function hasCircularDependency(taskId, dependencyIds, existingTasks = []) {
+  const target = (taskId || '').trim().toLowerCase();
+  if (!target) return false;
+
+  const adj = new Map();
+  for (const task of existingTasks) {
+    const id = (task?.id || '').trim().toLowerCase();
+    if (!id) continue;
+    const { isAll, tokens } = parseDependencyTokens(task.dependencies);
+    if (!isAll) {
+      adj.set(
+        id,
+        tokens.map((t) => t.toLowerCase())
+      );
+    }
+  }
+
+  const newDeps = (dependencyIds || []).map((d) => d.trim().toLowerCase()).filter(Boolean);
+  if (newDeps.includes(target)) {
+    return true;
+  }
+
+  adj.set(target, newDeps);
+
+  const visited = new Set();
+  const inStack = new Set();
+
+  function dfs(node) {
+    if (inStack.has(node)) return true;
+    if (visited.has(node)) return false;
+
+    visited.add(node);
+    inStack.add(node);
+
+    const neighbors = adj.get(node) || [];
+    for (const next of neighbors) {
+      if (dfs(next)) return true;
+    }
+
+    inStack.delete(node);
+    return false;
+  }
+
+  return dfs(target);
 }
 
 /**
@@ -599,9 +761,25 @@ export function isOwnerAssignedTask(task, ownerMap = {}, usersList = []) {
 
 /**
  * Determine whether a task is currently assigned to the given Student user.
+ * Prefers normalized task.assignedMembers (matched by user ID) when present.
  */
 export function isTaskAssignedToStudent(task, ownerMap = {}, studentUser = null) {
-  if (!task || !studentUser?.name) return false;
+  if (!task || !studentUser) return false;
+
+  if (Array.isArray(task.assignedMembers) && task.assignedMembers.length > 0) {
+    if (studentUser.id) {
+      return task.assignedMembers.some((member) => member?.id === studentUser.id);
+    }
+    if (!studentUser.name) return false;
+    const studentName = studentUser.name.trim().toLowerCase();
+    return task.assignedMembers.some(
+      (member) =>
+        typeof member?.name === 'string' &&
+        member.name.trim().toLowerCase() === studentName
+    );
+  }
+
+  if (!studentUser.name) return false;
   const effectiveOwner = (ownerMap[task.id]?.owner || task.owner || '').trim();
   if (!effectiveOwner) return false;
 

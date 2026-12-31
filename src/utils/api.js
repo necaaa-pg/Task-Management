@@ -87,6 +87,29 @@ export function fetchTasksApi(token) {
   });
 }
 
+export function createTaskApi(payload, token) {
+  return request('/api/tasks', {
+    method: 'POST',
+    body: payload,
+    token,
+  });
+}
+
+export function updateTaskDatesApi(taskId, { startDate, endDate }, token) {
+  return request(`/api/tasks/${encodeURIComponent(taskId)}/dates`, {
+    method: 'PATCH',
+    body: { startDate, endDate },
+    token,
+  });
+}
+
+export function deleteTaskApi(taskId, token) {
+  return request(`/api/tasks/${encodeURIComponent(taskId)}`, {
+    method: 'DELETE',
+    token,
+  });
+}
+
 export function updateTaskStatusApi(taskId, status, token) {
   return request(`/api/tasks/${encodeURIComponent(taskId)}/status`, {
     method: 'PATCH',
@@ -95,10 +118,14 @@ export function updateTaskStatusApi(taskId, status, token) {
   });
 }
 
-export function updateTaskOwnerApi(taskId, assignedOwner, token) {
+export function updateTaskOwnerApi(taskId, ownerPayload, token) {
+  const body =
+    typeof ownerPayload === 'object' && ownerPayload !== null
+      ? ownerPayload
+      : { assignedOwner: ownerPayload };
   return request(`/api/tasks/${encodeURIComponent(taskId)}/owner`, {
     method: 'PATCH',
-    body: { assignedOwner },
+    body,
     token,
   });
 }

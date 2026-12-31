@@ -1,7 +1,10 @@
 import { Router } from 'express';
 import {
+  createTask,
+  deleteTask,
   getActivityLogs,
   getTasks,
+  updateTaskDates,
   updateTaskOwner,
   updateTaskReview,
   updateTaskStatus,
@@ -18,6 +21,24 @@ router.get(
   '/tasks',
   requireRoles(ROLES.STUDENT, ROLES.OWNER, ROLES.MENTOR),
   getTasks
+);
+
+router.post(
+  '/tasks',
+  requireRoles(ROLES.OWNER),
+  createTask
+);
+
+router.patch(
+  '/tasks/:id/dates',
+  requireRoles(ROLES.OWNER),
+  updateTaskDates
+);
+
+router.delete(
+  '/tasks/:id',
+  requireRoles(ROLES.OWNER),
+  deleteTask
 );
 
 router.patch(

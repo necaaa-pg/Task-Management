@@ -18,6 +18,18 @@ const ACTION_META = Object.freeze({
     label: 'Owner Review',
     className: 'activity-badge-review',
   },
+  TASK_CREATED: {
+    label: 'Task Created',
+    className: 'activity-badge-created',
+  },
+  DATES_UPDATED: {
+    label: 'Dates Updated',
+    className: 'activity-badge-dates',
+  },
+  TASK_DELETED: {
+    label: 'Task Deleted',
+    className: 'activity-badge-deleted',
+  },
 });
 
 function formatLogTimestamp(isoString) {
@@ -94,10 +106,14 @@ export default function ActivityLog({ logs, isLoading }) {
       ) : (
         <ul className="activity-list">
           {filteredLogs.map((log) => {
-            const meta = ACTION_META[log.action] || {
+            const baseMeta = ACTION_META[log.action] || {
               label: log.action,
               className: 'activity-badge-status',
             };
+            const meta =
+              log.action === 'STATUS_AUTO_UPDATED' && log.new_value === 'Pending'
+                ? { ...baseMeta, label: 'Auto-Pending' }
+                : baseMeta;
             const roleLabel =
               log.user_role === 'system'
                 ? 'System'
@@ -115,14 +131,33 @@ export default function ActivityLog({ logs, isLoading }) {
                   </div>
 
                   <p className="activity-change-text">
-                    <strong>{log.user_name}</strong> ({roleLabel}) changed from{' '}
-                    <span className="activity-value-old">
-                      {log.old_value || '—'}
-                    </span>{' '}
-                    to{' '}
-                    <span className="activity-value-new">
-                      {log.new_value || '—'}
-                    </span>
+                    <strong>{log.user_name}</strong> ({roleLabel}){' '}
+                    {log.action === 'TASK_CREATED' ? (
+                      <>
+                        created task:{' '}
+                        <span className="activity-value-new">
+                          {log.new_value || '—'}
+                        </span>
+                      </>
+                    ) : log.action === 'TASK_DELETED' ? (
+                      <>
+                        deleted task:{' '}
+                        <span className="activity-value-old">
+                          {log.old_value || '—'}
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        changed from{' '}
+                        <span className="activity-value-old">
+                          {log.old_value || '—'}
+                        </span>{' '}
+                        to{' '}
+                        <span className="activity-value-new">
+                          {log.new_value || '—'}
+                        </span>
+                      </>
+                    )}
                   </p>
                 </div>
 

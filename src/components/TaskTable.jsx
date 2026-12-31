@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import {
   DEFAULT_OWNER_REVIEW_STATUS,
   DEFAULT_STATUS,
@@ -6,6 +7,7 @@ import {
   isTaskAssignedToStudent,
   isTaskOverdue,
 } from '../data/tasks';
+import MemberMultiSelect from './MemberMultiSelect';
 
 const STATUS_CLASS_MAP = Object.freeze({
   Pending: 'status-badge-pending',
@@ -63,14 +65,59 @@ export default function TaskTable({
   canCompleteOwnerTask = false,
   canUpdateOwner,
   canUpdateOwnerReview,
+  canCreateTask = false,
+  canEditTaskDates = false,
+  canDeleteTask = false,
   updatingTaskId,
   isLoading,
   onStatusChange,
   onOwnerChange,
   onOwnerReviewChange,
+  onOpenAddTask,
+  onOpenEditDates,
+  onOpenDeleteTask,
+  onEditingAssigneeChange,
   onResetFilters,
 }) {
-  const studentNames = registeredStudents.map((student) => student.name);
+  const [editingAssigneeTaskId, setEditingAssigneeTaskId] = useState(null);
+  const [draftAssigneeIds, setDraftAssigneeIds] = useState([]);
+  const [draftAssigneeError, setDraftAssigneeError] = useState('');
+  const [initialAssigneeIds, setInitialAssigneeIds] = useState([]);
+
+  const startEditingAssignees = (task) => {
+    const currentIds = Array.isArray(task.assignedMemberIds)
+      ? task.assignedMemberIds
+      : [];
+    setEditingAssigneeTaskId(task.id);
+    setDraftAssigneeIds(currentIds);
+    setInitialAssigneeIds(currentIds);
+    setDraftAssigneeError('');
+    if (onEditingAssigneeChange) onEditingAssigneeChange(task.id);
+  };
+
+  const cancelEditingAssignees = () => {
+    setEditingAssigneeTaskId(null);
+    setDraftAssigneeIds([]);
+    setInitialAssigneeIds([]);
+    setDraftAssigneeError('');
+    if (onEditingAssigneeChange) onEditingAssigneeChange(null);
+  };
+
+  const saveEditingAssignees = async (taskId) => {
+    if (draftAssigneeIds.length === 0) {
+      setDraftAssigneeError('Select at least 1 member.');
+      return;
+    }
+    if (draftAssigneeIds.length > 4) {
+      setDraftAssigneeError('Select at most 4 members.');
+      return;
+    }
+    setDraftAssigneeError('');
+    const ok = await onOwnerChange(taskId, draftAssigneeIds, initialAssigneeIds);
+    if (ok !== false) {
+      cancelEditingAssignees();
+    }
+  };
 
   return (
     <section className="table-card" aria-label="Task waterfall table">
@@ -86,19 +133,31 @@ export default function TaskTable({
           </p>
         </div>
 
-        <div className="row-legend" aria-label="Task row colour legend">
-          <span className="legend-item">
-            <span className="legend-swatch legend-overdue" aria-hidden="true" />
-            Overdue
-          </span>
-          <span className="legend-item">
-            <span className="legend-swatch legend-ongoing" aria-hidden="true" />
-            Ongoing (In Progress)
-          </span>
-          <span className="legend-item">
-            <span className="legend-swatch legend-completed" aria-hidden="true" />
-            Completed
-          </span>
+        <div className="table-header-actions">
+          <div className="row-legend" aria-label="Task row colour legend">
+            <span className="legend-item">
+              <span className="legend-swatch legend-overdue" aria-hidden="true" />
+              Overdue
+            </span>
+            <span className="legend-item">
+              <span className="legend-swatch legend-ongoing" aria-hidden="true" />
+              Ongoing (In Progress)
+            </span>
+            <span className="legend-item">
+              <span className="legend-swatch legend-completed" aria-hidden="true" />
+              Completed
+            </span>
+          </div>
+
+          {canCreateTask && (
+            <button
+              type="button"
+              className="btn-primary btn-add-task"
+              onClick={onOpenAddTask}
+            >
+              + Add Task
+            </button>
+          )}
         </div>
       </div>
 
@@ -134,6 +193,9 @@ export default function TaskTable({
                 <th scope="col">Status</th>
                 <th scope="col">Owner Review</th>
                 <th scope="col">Last Updated</th>
+                {(canEditTaskDates || canDeleteTask) && (
+                  <th scope="col">Actions</th>
+                )}
               </tr>
             </thead>
             <tbody>
@@ -159,8 +221,13 @@ export default function TaskTable({
                 const completedAtLabel = formatTimestamp(task.completedAt);
                 const reviewedAtLabel = formatTimestamp(task.reviewedAt);
                 const latestMeta = getLatestUpdateMeta(task);
-                const ownerInStudents = studentNames.includes(currentOwner);
                 const isBusy = updatingTaskId === task.id;
+                const isEditingAssignees = editingAssigneeTaskId === task.id;
+                const assignedDisplay =
+                  Array.isArray(task.assignedMembers) &&
+                  task.assignedMembers.length > 0
+                    ? task.assignedMembers.map((m) => m.name).join(' + ')
+                    : currentOwner;
 
                 const rowClasses = [
                   visualState === 'completed'
@@ -194,33 +261,68 @@ export default function TaskTable({
                     </td>
 
                     <td className="cell-owner">
-                      {canUpdateOwner ? (
-                        <select
-                          aria-label={`Assigned owner for ${task.id}`}
-                          value={currentOwner}
-                          disabled={isBusy}
-                          onChange={(event) =>
-                            onOwnerChange(task.id, event.target.value)
-                          }
-                          className="owner-select"
-                        >
-                          {!ownerInStudents && (
-                            <option value={currentOwner} disabled>
-                              {currentOwner} (Original)
-                            </option>
+                      {canUpdateOwner && isEditingAssignees ? (
+                        <div className="assignee-editor">
+                          <MemberMultiSelect
+                            options={registeredStudents}
+                            selectedIds={draftAssigneeIds}
+                            onChange={(nextIds) => {
+                              setDraftAssigneeIds(nextIds);
+                              if (nextIds.length > 0) setDraftAssigneeError('');
+                            }}
+                            maxSelections={4}
+                            disabled={isBusy}
+                            compact
+                            placeholder="Search member..."
+                            ariaLabel={`Search and edit assigned members for ${task.id}`}
+                          />
+                          {draftAssigneeError && (
+                            <p className="field-error assignee-error">
+                              {draftAssigneeError}
+                            </p>
                           )}
-                          {registeredStudents.map((student) => (
-                            <option key={student.id} value={student.name}>
-                              {student.name}
-                            </option>
-                          ))}
-                        </select>
+                          <div className="assignee-editor-actions">
+                            <button
+                              type="button"
+                              className="status-action-btn assignee-save-btn"
+                              disabled={isBusy || draftAssigneeIds.length === 0}
+                              aria-label={`Save assignees for ${task.id}`}
+                              onClick={() => saveEditingAssignees(task.id)}
+                            >
+                              {isBusy ? 'Saving...' : 'Save'}
+                            </button>
+                            <button
+                              type="button"
+                              className="status-action-btn assignee-cancel-btn"
+                              disabled={isBusy}
+                              aria-label={`Cancel editing assignees for ${task.id}`}
+                              onClick={cancelEditingAssignees}
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        </div>
                       ) : (
-                        <span>{currentOwner}</span>
+                        <div className="assignee-display-row">
+                          <span className="assignee-display-text">
+                            {assignedDisplay}
+                          </span>
+                          {canUpdateOwner && (
+                            <button
+                              type="button"
+                              className="assignee-edit-btn"
+                              disabled={isBusy}
+                              aria-label={`Edit assignees for ${task.id}`}
+                              onClick={() => startEditingAssignees(task)}
+                            >
+                              Edit
+                            </button>
+                          )}
+                        </div>
                       )}
 
                       {task.originalOwner &&
-                        currentOwner !== task.originalOwner && (
+                        assignedDisplay !== task.originalOwner && (
                           <div className="owner-meta">
                             Original: {task.originalOwner}
                           </div>
@@ -372,6 +474,52 @@ export default function TaskTable({
                         <span className="muted-dash">—</span>
                       )}
                     </td>
+
+                    {(canEditTaskDates || canDeleteTask) && (
+                      <td className="cell-actions">
+                        <div className="row-actions-group">
+                          {canEditTaskDates && (
+                            <button
+                              type="button"
+                              className="btn-edit-dates"
+                              disabled={isBusy}
+                              aria-label={`Edit dates for ${task.id}`}
+                              onClick={() => onOpenEditDates && onOpenEditDates(task)}
+                            >
+                              Edit Dates
+                            </button>
+                          )}
+                          {canDeleteTask && (
+                            <button
+                              type="button"
+                              className="btn-delete-task"
+                              disabled={isBusy}
+                              title={`Delete task ${task.id}`}
+                              aria-label={`Delete task ${task.id}`}
+                              onClick={() => onOpenDeleteTask && onOpenDeleteTask(task)}
+                            >
+                              <svg
+                                viewBox="0 0 24 24"
+                                width="14"
+                                height="14"
+                                fill="none"
+                                stroke="currentColor"
+                                strokeWidth="2"
+                                strokeLinecap="round"
+                                strokeLinejoin="round"
+                                aria-hidden="true"
+                              >
+                                <path d="M3 6h18" />
+                                <path d="M8 6V4h8v2" />
+                                <path d="M19 6l-1 14H6L5 6" />
+                                <path d="M10 11v6" />
+                                <path d="M14 11v6" />
+                              </svg>
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    )}
                   </tr>
                 );
               })}

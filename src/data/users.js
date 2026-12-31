@@ -39,6 +39,13 @@ const PREDEFINED_SEED_TIMESTAMP = '2026-12-18T00:00:00.000Z';
  * Default user accounts covering Student, Mentor, and Owner roles.
  * Common initial password is stored hashed in SQLite via database/seed.js.
  */
+export const ALLOWED_ASSIGNABLE_MEMBERS = Object.freeze([
+  Object.freeze({ name: 'Akilanethran', phone: '9363970620' }),
+  Object.freeze({ name: 'Brightton', phone: '9361123899' }),
+  Object.freeze({ name: 'Vigneshwara', phone: '8825610821' }),
+  Object.freeze({ name: 'Nickson', phone: '9345288967' }),
+]);
+
 export const PREDEFINED_USERS = [
   {
     id: 'default-akilanethran',
@@ -158,6 +165,9 @@ export function getUserPermissions(user) {
     canCompleteOwnerTask: isOwner,
     canUpdateTaskOwner: isOwner,
     canUpdateOwnerReview: isOwner,
+    canCreateTask: isOwner,
+    canEditTaskDates: isOwner,
+    canDeleteTask: isOwner,
     canEditTaskDetails: false,
   };
 }

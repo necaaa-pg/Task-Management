@@ -14,6 +14,8 @@ export const SORT_FIELDS = [
 export default function TaskFilters({
   filters,
   memberOptions,
+  batchOptions = BATCH_OPTIONS,
+  stageOptions = STAGE_OPTIONS,
   onFilterChange,
   onResetFilters,
   hasActiveFilters,
@@ -90,7 +92,7 @@ export default function TaskFilters({
             className="filter-select"
           >
             <option value="All">All Batches</option>
-            {BATCH_OPTIONS.map((batch) => (
+            {batchOptions.map((batch) => (
               <option key={batch} value={batch}>
                 {batch}
               </option>
@@ -109,7 +111,7 @@ export default function TaskFilters({
             className="filter-select"
           >
             <option value="All">All Stages</option>
-            {STAGE_OPTIONS.map((stage) => (
+            {stageOptions.map((stage) => (
               <option key={stage} value={stage}>
                 {stage}
               </option>

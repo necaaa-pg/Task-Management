@@ -1,6 +1,8 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  BATCH_OPTIONS,
   DEFAULT_STATUS,
+  STAGE_OPTIONS,
   TASK_SOURCE_METADATA,
   isTaskOverdue,
   matchesAssignedMember,
@@ -8,13 +10,19 @@ import {
 } from '../data/tasks';
 import { ROLE_LABELS } from '../data/users';
 import {
+  createTaskApi,
+  deleteTaskApi,
   fetchActivityLogsApi,
   fetchTasksApi,
+  updateTaskDatesApi,
   updateTaskOwnerApi,
   updateTaskReviewApi,
   updateTaskStatusApi,
 } from '../utils/api';
 import ActivityLog from './ActivityLog';
+import AddTaskModal from './AddTaskModal';
+import DeleteTaskModal from './DeleteTaskModal';
+import EditDatesModal from './EditDatesModal';
 import TaskFilters from './TaskFilters';
 import TaskTable from './TaskTable';
 
@@ -38,6 +46,7 @@ export default function Dashboard({
 }) {
   const [tasks, setTasks] = useState([]);
   const [registeredStudents, setRegisteredStudents] = useState([]);
+  const [assignableMembers, setAssignableMembers] = useState([]);
   const [activityLogs, setActivityLogs] = useState([]);
   const [unusualStatuses, setUnusualStatuses] = useState([]);
   const [filters, setFilters] = useState(INITIAL_FILTERS);
@@ -45,7 +54,24 @@ export default function Dashboard({
   const [isSyncing, setIsSyncing] = useState(false);
   const [updatingTaskId, setUpdatingTaskId] = useState(null);
   const [apiError, setApiError] = useState('');
+  const [successMessage, setSuccessMessage] = useState('');
   const [lastSyncedAt, setLastSyncedAt] = useState(null);
+  const [isAddTaskOpen, setIsAddTaskOpen] = useState(false);
+  const [addTaskError, setAddTaskError] = useState('');
+  const [isCreatingTask, setIsCreatingTask] = useState(false);
+  const [editingDateTask, setEditingDateTask] = useState(null);
+  const [editDatesError, setEditDatesError] = useState('');
+  const [isSavingDates, setIsSavingDates] = useState(false);
+  const [deletingTask, setDeletingTask] = useState(null);
+  const [deleteTaskError, setDeleteTaskError] = useState('');
+  const [isDeletingTask, setIsDeletingTask] = useState(false);
+  const [editingAssigneeTaskId, setEditingAssigneeTaskId] = useState(null);
+  const wasModalOpenRef = useRef(false);
+  const isModalOpen =
+    isAddTaskOpen ||
+    Boolean(editingDateTask) ||
+    Boolean(editingAssigneeTaskId) ||
+    Boolean(deletingTask);
 
   const handleApiFailure = useCallback(
     (error, fallbackMessage) => {
@@ -76,6 +102,11 @@ export default function Dashboard({
         setRegisteredStudents(
           Array.isArray(tasksPayload.students) ? tasksPayload.students : []
         );
+        setAssignableMembers(
+          Array.isArray(tasksPayload.assignableMembers)
+            ? tasksPayload.assignableMembers
+            : []
+        );
         setActivityLogs(
           Array.isArray(activityPayload.logs) ? activityPayload.logs : []
         );
@@ -103,7 +134,19 @@ export default function Dashboard({
     refreshWorkspaceData({ silent: false });
   }, [refreshWorkspaceData]);
 
+  // Pause background polling & focus refresh while Add Task or Edit Dates modal is open.
+  // Resume polling and immediately sync once when the modal closes.
   useEffect(() => {
+    if (isModalOpen) {
+      wasModalOpenRef.current = true;
+      return undefined;
+    }
+
+    if (wasModalOpenRef.current) {
+      wasModalOpenRef.current = false;
+      refreshWorkspaceData({ silent: true });
+    }
+
     const intervalId = window.setInterval(() => {
       if (document.visibilityState === 'visible') {
         refreshWorkspaceData({ silent: true });
@@ -119,7 +162,7 @@ export default function Dashboard({
       window.clearInterval(intervalId);
       window.removeEventListener('focus', handleFocus);
     };
-  }, [refreshWorkspaceData]);
+  }, [isModalOpen, refreshWorkspaceData]);
 
   const applyTaskPatch = (updatedTask) => {
     if (!updatedTask) return;
@@ -152,21 +195,43 @@ export default function Dashboard({
     }
   };
 
-  const handleOwnerChange = async (taskId, nextOwnerName) => {
+  const handleOwnerChange = async (
+    taskId,
+    nextOwner,
+    expectedAssigneeIds = null
+  ) => {
     if (!permissions.canUpdateTaskOwner) {
       setApiError('Permission denied: only Owners can reassign task owners.');
-      return;
+      return false;
     }
+
+    const payload = Array.isArray(nextOwner)
+      ? {
+          assignedMemberIds: nextOwner,
+          ...(Array.isArray(expectedAssigneeIds)
+            ? { expectedAssigneeIds }
+            : {}),
+        }
+      : typeof nextOwner === 'object' && nextOwner !== null
+      ? { studentId: nextOwner.id, assignedOwner: nextOwner.name }
+      : { assignedOwner: nextOwner };
 
     setUpdatingTaskId(taskId);
     setApiError('');
 
     try {
-      const response = await updateTaskOwnerApi(taskId, nextOwnerName, token);
+      const response = await updateTaskOwnerApi(taskId, payload, token);
       applyTaskPatch(response.task);
+      setSuccessMessage(
+        `Updated assignees for ${taskId}: ${
+          response?.task?.assignedOwner || 'Saved'
+        }.`
+      );
       await refreshWorkspaceData({ silent: true });
+      return true;
     } catch (error) {
-      handleApiFailure(error, 'Failed to reassign task owner.');
+      handleApiFailure(error, 'Failed to reassign task owners.');
+      return false;
     } finally {
       setUpdatingTaskId(null);
     }
@@ -194,6 +259,110 @@ export default function Dashboard({
     }
   };
 
+  const handleCreateTask = async (payload) => {
+    if (!permissions.canCreateTask) {
+      setAddTaskError('Permission denied: only Owners can create tasks.');
+      return;
+    }
+
+    setIsCreatingTask(true);
+    setAddTaskError('');
+    setApiError('');
+    setSuccessMessage('');
+
+    try {
+      const response = await createTaskApi(payload, token);
+      if (response?.task) {
+        setTasks((prev) => [...prev, response.task]);
+      }
+      setIsAddTaskOpen(false);
+      setSuccessMessage(
+        `Task ${response?.task?.id || payload.id} created successfully with status ${
+          response?.task?.status || 'Pending'
+        }.`
+      );
+      await refreshWorkspaceData({ silent: true });
+    } catch (error) {
+      if (error?.status === 401) {
+        onAuthExpired();
+        return;
+      }
+      setAddTaskError(error?.message || 'Failed to create task.');
+    } finally {
+      setIsCreatingTask(false);
+    }
+  };
+
+  const handleSaveTaskDates = async (taskId, { startDate, endDate }) => {
+    if (!permissions.canEditTaskDates) {
+      setEditDatesError('Permission denied: only Owners can modify task dates.');
+      return;
+    }
+
+    setIsSavingDates(true);
+    setEditDatesError('');
+    setApiError('');
+    setSuccessMessage('');
+
+    try {
+      const response = await updateTaskDatesApi(
+        taskId,
+        { startDate, endDate },
+        token
+      );
+      if (response?.task) {
+        applyTaskPatch(response.task);
+      }
+      setEditingDateTask(null);
+      setSuccessMessage(
+        response?.unchanged && !response?.statusChanged
+          ? `Dates for ${taskId} are unchanged.`
+          : response?.statusChanged
+          ? `Updated dates for ${taskId} (${response?.task?.startDate} → ${response?.task?.endDate}). Status automatically updated from ${response.previousStatus} to ${response.newStatus}.`
+          : `Updated dates for ${taskId} (${response?.task?.startDate} → ${response?.task?.endDate}).`
+      );
+      await refreshWorkspaceData({ silent: true });
+    } catch (error) {
+      if (error?.status === 401) {
+        onAuthExpired();
+        return;
+      }
+      setEditDatesError(error?.message || 'Failed to update task dates.');
+    } finally {
+      setIsSavingDates(false);
+    }
+  };
+
+  const handleConfirmDeleteTask = async (taskId) => {
+    if (!permissions.canDeleteTask) {
+      setDeleteTaskError('Permission denied: only Owners can delete tasks.');
+      return;
+    }
+
+    setIsDeletingTask(true);
+    setDeleteTaskError('');
+    setApiError('');
+    setSuccessMessage('');
+
+    try {
+      const response = await deleteTaskApi(taskId, token);
+      setTasks((prev) => prev.filter((item) => item.id !== taskId));
+      setDeletingTask(null);
+      setSuccessMessage(
+        `Task ${response?.deletedTaskId || taskId} deleted successfully.`
+      );
+      await refreshWorkspaceData({ silent: true });
+    } catch (error) {
+      if (error?.status === 401) {
+        onAuthExpired();
+        return;
+      }
+      setDeleteTaskError(error?.message || 'Failed to delete task.');
+    } finally {
+      setIsDeletingTask(false);
+    }
+  };
+
   const handleFilterChange = (key, value) => {
     setFilters((prev) => ({
       ...prev,
@@ -216,14 +385,37 @@ export default function Dashboard({
 
   const memberOptions = useMemo(() => {
     const names = new Set(registeredStudents.map((student) => student.name));
-    const hasOwnerTasks = tasks.some(
-      (task) => (task.assignedOwner || task.originalOwner) === 'Owner'
-    );
-    if (hasOwnerTasks) {
-      names.add('Owner');
+    for (const task of tasks) {
+      const effectiveOwner = (task.assignedOwner || task.originalOwner || '').trim();
+      if (effectiveOwner === 'Owner') {
+        names.add('Owner');
+      } else if (
+        assignableMembers.some(
+          (member) =>
+            member.name.trim().toLowerCase() === effectiveOwner.toLowerCase()
+        )
+      ) {
+        names.add(effectiveOwner);
+      }
     }
     return Array.from(names);
-  }, [registeredStudents, tasks]);
+  }, [registeredStudents, assignableMembers, tasks]);
+
+  const batchOptions = useMemo(() => {
+    const set = new Set(BATCH_OPTIONS);
+    for (const task of tasks) {
+      if (task.batch) set.add(task.batch);
+    }
+    return Array.from(set);
+  }, [tasks]);
+
+  const stageOptions = useMemo(() => {
+    const set = new Set(STAGE_OPTIONS);
+    for (const task of tasks) {
+      if (task.stage) set.add(task.stage);
+    }
+    return Array.from(set);
+  }, [tasks]);
 
   // Global summary counts always reflect all database tasks (independent of table filters).
   const summary = useMemo(() => {
@@ -269,16 +461,29 @@ export default function Dashboard({
     const query = filters.search.trim().toLowerCase();
 
     const filtered = tasks.filter((task) => {
+      const effectiveOwner = task.assignedOwner || task.originalOwner || '';
+      const memberNames =
+        Array.isArray(task.assignedMembers) && task.assignedMembers.length > 0
+          ? task.assignedMembers.map((member) => member.name)
+          : [];
+
       if (query) {
         const matchesQuery =
           task.id.toLowerCase().includes(query) ||
-          task.title.toLowerCase().includes(query);
+          task.title.toLowerCase().includes(query) ||
+          effectiveOwner.toLowerCase().includes(query) ||
+          memberNames.some((name) => name.toLowerCase().includes(query));
         if (!matchesQuery) return false;
       }
 
-      const effectiveOwner = task.assignedOwner || task.originalOwner;
-      if (!matchesAssignedMember(effectiveOwner, filters.member)) {
-        return false;
+      if (filters.member !== 'All') {
+        const target = filters.member.trim().toLowerCase();
+        const matchesNormalized = memberNames.some(
+          (name) => name.trim().toLowerCase() === target
+        );
+        if (!matchesNormalized && !matchesAssignedMember(effectiveOwner, filters.member)) {
+          return false;
+        }
       }
 
       if (filters.batch !== 'All' && task.batch !== filters.batch) {
@@ -346,10 +551,10 @@ export default function Dashboard({
     ? {
         className: 'role-info-owner',
         pillClass: 'access-pill-owner',
-        pillText: 'Owner · Reassign, Review & Complete',
+        pillText: 'Owner · Create, Schedule, Review & Complete',
         title: `Owner Access (${roleLabel}):`,
         message:
-          'You can reassign task owners to registered Students, update Owner Review Status on Owner-assigned tasks, and mark any task in Review as Completed. Pending and In Progress tasks cannot be completed directly.',
+          'You can create new tasks, modify task dates, reassign task owners to registered Students, update Owner Review Status on Owner-assigned tasks, and mark any task in Review as Completed. Pending and In Progress tasks cannot be completed directly.',
       }
     : {
         className: 'role-info-mentor',
@@ -373,6 +578,19 @@ export default function Dashboard({
       <div className={`role-info-banner ${roleBannerConfig.className}`} role="status">
         <strong>{roleBannerConfig.title}</strong> {roleBannerConfig.message}
       </div>
+
+      {successMessage && (
+        <div className="alert-success sync-alert" role="status">
+          <span className="sync-alert-text">{successMessage}</span>
+          <button
+            type="button"
+            className="btn-reset-filters"
+            onClick={() => setSuccessMessage('')}
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {apiError && (
         <div className="alert-error sync-alert" role="alert">
@@ -512,6 +730,8 @@ export default function Dashboard({
       <TaskFilters
         filters={filters}
         memberOptions={memberOptions}
+        batchOptions={batchOptions}
+        stageOptions={stageOptions}
         onFilterChange={handleFilterChange}
         onResetFilters={handleResetFilters}
         hasActiveFilters={hasActiveFilters}
@@ -527,15 +747,82 @@ export default function Dashboard({
         canCompleteOwnerTask={Boolean(permissions.canCompleteOwnerTask)}
         canUpdateOwner={permissions.canUpdateTaskOwner}
         canUpdateOwnerReview={permissions.canUpdateOwnerReview}
+        canCreateTask={Boolean(permissions.canCreateTask)}
+        canEditTaskDates={Boolean(permissions.canEditTaskDates)}
+        canDeleteTask={Boolean(permissions.canDeleteTask)}
         updatingTaskId={updatingTaskId}
         isLoading={isLoading}
         onStatusChange={handleStatusChange}
         onOwnerChange={handleOwnerChange}
         onOwnerReviewChange={handleOwnerReviewChange}
+        onOpenAddTask={() => {
+          setAddTaskError('');
+          setIsAddTaskOpen(true);
+        }}
+        onOpenEditDates={(task) => {
+          setEditDatesError('');
+          setEditingDateTask(task);
+        }}
+        onOpenDeleteTask={(task) => {
+          setDeleteTaskError('');
+          setDeletingTask(task);
+        }}
+        onEditingAssigneeChange={setEditingAssigneeTaskId}
         onResetFilters={handleResetFilters}
       />
 
       <ActivityLog logs={activityLogs} isLoading={isLoading} />
+
+      {permissions.canCreateTask && (
+        <AddTaskModal
+          isOpen={isAddTaskOpen}
+          assignableMembers={
+            assignableMembers.length > 0 ? assignableMembers : registeredStudents
+          }
+          existingTasks={tasks}
+          batchOptions={batchOptions}
+          stageOptions={stageOptions}
+          isSubmitting={isCreatingTask}
+          serverError={addTaskError}
+          onClose={() => {
+            if (!isCreatingTask) {
+              setIsAddTaskOpen(false);
+              setAddTaskError('');
+            }
+          }}
+          onSubmit={handleCreateTask}
+        />
+      )}
+
+      {permissions.canEditTaskDates && (
+        <EditDatesModal
+          task={editingDateTask}
+          isSubmitting={isSavingDates}
+          serverError={editDatesError}
+          onClose={() => {
+            if (!isSavingDates) {
+              setEditingDateTask(null);
+              setEditDatesError('');
+            }
+          }}
+          onSave={handleSaveTaskDates}
+        />
+      )}
+
+      {permissions.canDeleteTask && (
+        <DeleteTaskModal
+          task={deletingTask}
+          isDeleting={isDeletingTask}
+          serverError={deleteTaskError}
+          onCancel={() => {
+            if (!isDeletingTask) {
+              setDeletingTask(null);
+              setDeleteTaskError('');
+            }
+          }}
+          onConfirm={handleConfirmDeleteTask}
+        />
+      )}
     </main>
   );
 }

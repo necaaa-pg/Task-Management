@@ -2,12 +2,69 @@ import {
   getAssignedMemberTokens,
 } from '../../src/data/tasks.js';
 import {
+  ALLOWED_ASSIGNABLE_MEMBERS,
   ROLES,
   getUserPermissions,
   normalizeRole,
 } from '../../src/data/users.js';
 
-export { ROLES, getUserPermissions, normalizeRole };
+export { ALLOWED_ASSIGNABLE_MEMBERS, ROLES, getUserPermissions, normalizeRole };
+
+/**
+ * Resolve the exact 4 canonical team member accounts from registered student rows.
+ * - Strictly allows only Akilanethran, Brightton, Vigneshwara, and Nickson.
+ * - Resolves duplicates deterministically using each member's canonical phone number.
+ * - Never returns extra registered students, Owners, Mentors, or duplicate rows.
+ */
+export function resolveCanonicalAssignableMembers(studentRows = []) {
+  const resolved = [];
+  const ambiguous = [];
+
+  for (const allowed of ALLOWED_ASSIGNABLE_MEMBERS) {
+    const exactNameMatches = studentRows.filter(
+      (row) =>
+        row &&
+        normalizeRole(row.role) === ROLES.STUDENT &&
+        typeof row.name === 'string' &&
+        row.name.trim().toLowerCase() === allowed.name.toLowerCase()
+    );
+
+    if (exactNameMatches.length === 0) {
+      continue;
+    }
+
+    // 1. Canonical phone match (unambiguous real account)
+    const phoneMatch = exactNameMatches.find(
+      (row) => typeof row.phone === 'string' && row.phone.trim() === allowed.phone
+    );
+    if (phoneMatch) {
+      resolved.push({
+        id: phoneMatch.id,
+        name: allowed.name,
+        role: ROLES.STUDENT,
+      });
+      continue;
+    }
+
+    // 2. Single row matching name (e.g., clean fixture DB without duplicates)
+    if (exactNameMatches.length === 1) {
+      resolved.push({
+        id: exactNameMatches[0].id,
+        name: allowed.name,
+        role: ROLES.STUDENT,
+      });
+      continue;
+    }
+
+    // 3. Multiple matches and none matched canonical phone -> record ambiguity explicitly
+    ambiguous.push({
+      name: allowed.name,
+      candidateIds: exactNameMatches.map((r) => r.id),
+    });
+  }
+
+  return { members: resolved, ambiguous };
+}
 
 /**
  * Strip password_hash or password fields before sending any user object in API responses.
@@ -20,9 +77,17 @@ export function sanitizeDbUser(userRow) {
 
 /**
  * Determine whether a task row is currently assigned to the given Student.
+ * When normalized task_assignees rows are provided (non-empty), authorization
+ * strictly checks exact canonical user_id membership.
  */
-export function isTaskAssignedToStudentRow(taskRow, studentUser) {
-  if (!taskRow || !studentUser?.name) return false;
+export function isTaskAssignedToStudentRow(taskRow, studentUser, assignees = null) {
+  if (!taskRow || !studentUser) return false;
+
+  if (Array.isArray(assignees) && assignees.length > 0) {
+    return assignees.some((member) => member.id === studentUser.id);
+  }
+
+  if (!studentUser.name) return false;
   const effectiveOwner = (taskRow.assigned_owner || '').trim();
   if (!effectiveOwner) return false;
 

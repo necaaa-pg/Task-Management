@@ -52,9 +52,29 @@ CREATE TABLE IF NOT EXISTS owner_reviews (
   FOREIGN KEY (reviewed_by) REFERENCES users(id) ON DELETE SET NULL
 );
 
+CREATE TABLE IF NOT EXISTS task_assignees (
+  task_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  assigned_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (task_id, user_id),
+  FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+  FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS deleted_tasks (
+  task_id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  assigned_owner TEXT,
+  previous_status TEXT,
+  deleted_by TEXT,
+  deleted_by_name TEXT,
+  deleted_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 CREATE TABLE IF NOT EXISTS activity_logs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   task_id TEXT NOT NULL,
+  task_title TEXT,
   user_id TEXT,
   user_name TEXT,
   user_role TEXT,
@@ -62,7 +82,6 @@ CREATE TABLE IF NOT EXISTS activity_logs (
   old_value TEXT,
   new_value TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
-  FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE,
   FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL
 );
 
@@ -71,6 +90,7 @@ CREATE INDEX IF NOT EXISTS idx_tasks_assigned_owner ON tasks(assigned_owner);
 CREATE INDEX IF NOT EXISTS idx_tasks_stage ON tasks(stage);
 CREATE INDEX IF NOT EXISTS idx_task_statuses_status ON task_statuses(status);
 CREATE INDEX IF NOT EXISTS idx_owner_reviews_status ON owner_reviews(review_status);
+CREATE INDEX IF NOT EXISTS idx_task_assignees_user_id ON task_assignees(user_id);
 CREATE INDEX IF NOT EXISTS idx_activity_logs_task_id ON activity_logs(task_id);
 CREATE INDEX IF NOT EXISTS idx_activity_logs_user_id ON activity_logs(user_id);
 CREATE INDEX IF NOT EXISTS idx_activity_logs_created_at ON activity_logs(created_at DESC);

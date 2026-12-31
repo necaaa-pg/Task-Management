@@ -87,6 +87,12 @@
   --activity-owner-text: #6b21a8;
   --activity-review-bg: #fef3c7;
   --activity-review-text: #b45309;
+  --activity-created-bg: #d1fae5;
+  --activity-created-text: #047857;
+  --activity-dates-bg: #e0e7ff;
+  --activity-dates-text: #3730a3;
+  --activity-deleted-bg: #fee2e2;
+  --activity-deleted-text: #b91c1c;
 }
 
 /* Dark theme is opt-in via data-theme="dark" so the original light theme remains default. */
@@ -165,6 +171,12 @@
   --activity-owner-text: #e9d5ff;
   --activity-review-bg: rgba(217, 119, 6, 0.22);
   --activity-review-text: #fde68a;
+  --activity-created-bg: rgba(16, 185, 129, 0.22);
+  --activity-created-text: #a7f3d0;
+  --activity-dates-bg: rgba(99, 102, 241, 0.24);
+  --activity-dates-text: #c7d2fe;
+  --activity-deleted-bg: rgba(220, 38, 38, 0.22);
+  --activity-deleted-text: #fecaca;
 }
 
 *,

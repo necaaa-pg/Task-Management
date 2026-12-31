@@ -73,7 +73,18 @@ export async function seedDatabase(dbArg) {
       }
     }
 
+    const deletedTaskRows = await tx.queryAll(
+      'SELECT task_id FROM deleted_tasks'
+    );
+    const deletedTaskIds = new Set(
+      deletedTaskRows.map((row) => (row.task_id || '').trim().toLowerCase())
+    );
+
     for (const task of EXCEL_TASKS) {
+      if (deletedTaskIds.has(task.id.trim().toLowerCase())) {
+        continue;
+      }
+
       const result = await tx.execute(
         `INSERT INTO tasks (
            id, excel_row, day, title, original_owner, assigned_owner,

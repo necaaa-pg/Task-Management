@@ -45,9 +45,27 @@ CREATE TABLE IF NOT EXISTS owner_reviews (
   reviewed_at TEXT
 );
 
+CREATE TABLE IF NOT EXISTS task_assignees (
+  task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  assigned_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP::TEXT),
+  PRIMARY KEY (task_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS deleted_tasks (
+  task_id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  assigned_owner TEXT,
+  previous_status TEXT,
+  deleted_by TEXT,
+  deleted_by_name TEXT,
+  deleted_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP::TEXT)
+);
+
 CREATE TABLE IF NOT EXISTS activity_logs (
   id SERIAL PRIMARY KEY,
-  task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  task_id TEXT NOT NULL,
+  task_title TEXT,
   user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
   user_name TEXT,
   user_role TEXT,
@@ -62,6 +80,7 @@ CREATE INDEX IF NOT EXISTS idx_tasks_assigned_owner ON tasks(assigned_owner);
 CREATE INDEX IF NOT EXISTS idx_tasks_stage ON tasks(stage);
 CREATE INDEX IF NOT EXISTS idx_task_statuses_status ON task_statuses(status);
 CREATE INDEX IF NOT EXISTS idx_owner_reviews_status ON owner_reviews(review_status);
+CREATE INDEX IF NOT EXISTS idx_task_assignees_user_id ON task_assignees(user_id);
 CREATE INDEX IF NOT EXISTS idx_activity_logs_task_id ON activity_logs(task_id);
 CREATE INDEX IF NOT EXISTS idx_activity_logs_user_id ON activity_logs(user_id);
 CREATE INDEX IF NOT EXISTS idx_activity_logs_created_at ON activity_logs(created_at DESC);

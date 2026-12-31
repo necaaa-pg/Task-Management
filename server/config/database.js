@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
+import { getAssignedMemberTokens } from '../../src/data/tasks.js';
+import { resolveCanonicalAssignableMembers } from '../utils/permissions.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -361,6 +363,370 @@ export async function migrateTaskStatusesPostgres(pool) {
 }
 
 /**
+ * Safely and idempotently create and backfill the normalized task_assignees table
+ * on SQLite from existing tasks.assigned_owner values.
+ * - Preserves all existing task records, legacy columns, and Owner tasks.
+ * - Never overwrites tasks that already have rows in task_assignees.
+ * - Resolves duplicate student accounts to their canonical IDs.
+ */
+export function migrateTaskAssigneesSqlite(rawDb) {
+  rawDb.exec(`
+    CREATE TABLE IF NOT EXISTS task_assignees (
+      task_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      assigned_at TEXT NOT NULL DEFAULT (datetime('now')),
+      PRIMARY KEY (task_id, user_id),
+      FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_task_assignees_user_id ON task_assignees(user_id);
+  `);
+
+  const studentRows = rawDb
+    .prepare("SELECT id, name, phone, role FROM users WHERE role = 'student'")
+    .all();
+  const { members: canonicalMembers, ambiguous } =
+    resolveCanonicalAssignableMembers(studentRows);
+
+  if (ambiguous.length > 0) {
+    console.warn(
+      'Skipping ambiguous task_assignees backfill for member(s):',
+      ambiguous
+    );
+  }
+
+  const byLowerName = new Map(
+    canonicalMembers.map((member) => [member.name.toLowerCase(), member])
+  );
+
+  const tasksWithoutAssignees = rawDb
+    .prepare(
+      `SELECT t.id, t.assigned_owner
+       FROM tasks t
+       WHERE NOT EXISTS (
+         SELECT 1 FROM task_assignees ta WHERE ta.task_id = t.id
+       )
+       ORDER BY t.excel_row ASC`
+    )
+    .all();
+
+  const insertStmt = rawDb.prepare(
+    `INSERT INTO task_assignees (task_id, user_id)
+     VALUES (?, ?)
+     ON CONFLICT(task_id, user_id) DO NOTHING`
+  );
+
+  let insertedRows = 0;
+  let migratedTasks = 0;
+
+  const backfill = rawDb.transaction(() => {
+    for (const task of tasksWithoutAssignees) {
+      const tokens = getAssignedMemberTokens(task.assigned_owner || '');
+      const seenUserIds = new Set();
+      let taskInserted = 0;
+
+      for (const token of tokens) {
+        const canonical = byLowerName.get(token.trim().toLowerCase());
+        if (!canonical || seenUserIds.has(canonical.id)) continue;
+        seenUserIds.add(canonical.id);
+        const info = insertStmt.run(task.id, canonical.id);
+        if (info.changes > 0) {
+          insertedRows += info.changes;
+          taskInserted += info.changes;
+        }
+      }
+
+      if (taskInserted > 0) {
+        migratedTasks += 1;
+      }
+    }
+  });
+  backfill();
+
+  const fkViolations = rawDb.pragma('foreign_key_check');
+  if (fkViolations.length > 0) {
+    console.warn(
+      'SQLite foreign_key_check after task_assignees migration reported violation(s):',
+      fkViolations
+    );
+  }
+
+  return {
+    evaluatedTasks: tasksWithoutAssignees.length,
+    migratedTasks,
+    insertedRows,
+    ambiguous,
+    fkViolations,
+  };
+}
+
+/**
+ * Safely and idempotently create and backfill the normalized task_assignees table
+ * on PostgreSQL (Neon / standard Postgres) using a transaction + advisory lock.
+ */
+export async function migrateTaskAssigneesPostgres(pool) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query(
+      "SELECT pg_advisory_xact_lock(hashtext('task_tracker_migrate_task_assignees_v1'))"
+    );
+
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS task_assignees (
+        task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        assigned_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP::TEXT),
+        PRIMARY KEY (task_id, user_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_task_assignees_user_id ON task_assignees(user_id);
+    `);
+
+    const studentRes = await client.query(
+      "SELECT id, name, phone, role FROM users WHERE role = 'student'"
+    );
+    const { members: canonicalMembers, ambiguous } =
+      resolveCanonicalAssignableMembers(studentRes.rows || []);
+
+    if (ambiguous.length > 0) {
+      console.warn(
+        'Skipping ambiguous task_assignees backfill for member(s):',
+        ambiguous
+      );
+    }
+
+    const byLowerName = new Map(
+      canonicalMembers.map((member) => [member.name.toLowerCase(), member])
+    );
+
+    const tasksRes = await client.query(`
+      SELECT t.id, t.assigned_owner
+      FROM tasks t
+      WHERE NOT EXISTS (
+        SELECT 1 FROM task_assignees ta WHERE ta.task_id = t.id
+      )
+      ORDER BY t.excel_row ASC
+    `);
+
+    let insertedRows = 0;
+    let migratedTasks = 0;
+
+    for (const task of tasksRes.rows || []) {
+      const tokens = getAssignedMemberTokens(task.assigned_owner || '');
+      const seenUserIds = new Set();
+      let taskInserted = 0;
+
+      for (const token of tokens) {
+        const canonical = byLowerName.get(token.trim().toLowerCase());
+        if (!canonical || seenUserIds.has(canonical.id)) continue;
+        seenUserIds.add(canonical.id);
+        const res = await client.query(
+          `INSERT INTO task_assignees (task_id, user_id)
+           VALUES ($1, $2)
+           ON CONFLICT(task_id, user_id) DO NOTHING`,
+          [task.id, canonical.id]
+        );
+        const changes = res.rowCount ?? 0;
+        if (changes > 0) {
+          insertedRows += changes;
+          taskInserted += changes;
+        }
+      }
+
+      if (taskInserted > 0) {
+        migratedTasks += 1;
+      }
+    }
+
+    await client.query('COMMIT');
+
+    return {
+      evaluatedTasks: (tasksRes.rows || []).length,
+      migratedTasks,
+      insertedRows,
+      ambiguous,
+    };
+  } catch (error) {
+    try {
+      await client.query('ROLLBACK');
+    } catch {
+      // Ignore rollback error
+    }
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+/**
+ * Safely and idempotently prepare SQLite for Owner task deletion:
+ * - Creates deleted_tasks tombstone table so deleted seeded tasks are never re-inserted.
+ * - Rebuilds activity_logs without ON DELETE CASCADE on task_id and adds task_title
+ *   so historical logs and TASK_DELETED entries survive task deletion permanently.
+ * - Preserves all existing activity log rows, IDs, timestamps, and user references.
+ * - Guarantees PRAGMA foreign_keys = ON via try/finally and runs PRAGMA foreign_key_check.
+ */
+export function migrateTaskDeletionSqlite(rawDb) {
+  rawDb.exec(`
+    CREATE TABLE IF NOT EXISTS deleted_tasks (
+      task_id TEXT PRIMARY KEY,
+      title TEXT NOT NULL,
+      assigned_owner TEXT,
+      previous_status TEXT,
+      deleted_by TEXT,
+      deleted_by_name TEXT,
+      deleted_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+  `);
+
+  const activityDef = rawDb
+    .prepare(
+      "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'activity_logs'"
+    )
+    .get();
+  const activitySql = activityDef?.sql || '';
+  const activityCols = getSqliteColumnNames(rawDb, 'activity_logs');
+  const hasTaskCascadeFk =
+    /FOREIGN KEY\s*\(\s*task_id\s*\)\s*REFERENCES\s+tasks\s*\(\s*id\s*\)/i.test(
+      activitySql
+    );
+  const missingTaskTitle = !activityCols.includes('task_title');
+  const needsRebuild = hasTaskCascadeFk || missingTaskTitle;
+
+  if (needsRebuild) {
+    rawDb.pragma('foreign_keys = OFF');
+    try {
+      const rebuild = rawDb.transaction(() => {
+        const titleSelect = missingTaskTitle
+          ? '(SELECT t.title FROM tasks t WHERE t.id = al.task_id)'
+          : 'COALESCE(al.task_title, (SELECT t.title FROM tasks t WHERE t.id = al.task_id))';
+
+        rawDb.exec(`
+          CREATE TABLE activity_logs_del_migrated (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id TEXT NOT NULL,
+            task_title TEXT,
+            user_id TEXT,
+            user_name TEXT,
+            user_role TEXT,
+            action TEXT NOT NULL,
+            old_value TEXT,
+            new_value TEXT,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL
+          );
+
+          INSERT INTO activity_logs_del_migrated (
+            id, task_id, task_title, user_id, user_name, user_role, action, old_value, new_value, created_at
+          )
+          SELECT
+            al.id,
+            al.task_id,
+            ${titleSelect},
+            al.user_id,
+            al.user_name,
+            al.user_role,
+            al.action,
+            al.old_value,
+            al.new_value,
+            al.created_at
+          FROM activity_logs al;
+
+          DROP TABLE activity_logs;
+          ALTER TABLE activity_logs_del_migrated RENAME TO activity_logs;
+
+          CREATE INDEX IF NOT EXISTS idx_activity_logs_task_id ON activity_logs(task_id);
+          CREATE INDEX IF NOT EXISTS idx_activity_logs_user_id ON activity_logs(user_id);
+          CREATE INDEX IF NOT EXISTS idx_activity_logs_created_at ON activity_logs(created_at DESC);
+        `);
+      });
+      rebuild();
+    } finally {
+      rawDb.pragma('foreign_keys = ON');
+    }
+  }
+
+  const fkViolations = rawDb.pragma('foreign_key_check');
+  if (fkViolations.length > 0) {
+    console.warn(
+      'SQLite foreign_key_check after task deletion migration reported violation(s):',
+      fkViolations
+    );
+  }
+
+  return {
+    rebuiltActivityLogs: needsRebuild,
+    fkViolations,
+  };
+}
+
+/**
+ * Safely and idempotently prepare PostgreSQL for Owner task deletion:
+ * - Uses a transaction + advisory lock.
+ * - Creates deleted_tasks tombstone table.
+ * - Adds activity_logs.task_title and backfills from tasks.
+ * - Drops any foreign key constraint referencing tasks from activity_logs.task_id.
+ */
+export async function migrateTaskDeletionPostgres(pool) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query(
+      "SELECT pg_advisory_xact_lock(hashtext('task_tracker_migrate_task_deletion_v1'))"
+    );
+
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS deleted_tasks (
+        task_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        assigned_owner TEXT,
+        previous_status TEXT,
+        deleted_by TEXT,
+        deleted_by_name TEXT,
+        deleted_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP::TEXT)
+      );
+    `);
+
+    await client.query(
+      'ALTER TABLE activity_logs ADD COLUMN IF NOT EXISTS task_title TEXT'
+    );
+    await client.query(`
+      UPDATE activity_logs al
+      SET task_title = t.title
+      FROM tasks t
+      WHERE al.task_id = t.id AND al.task_title IS NULL
+    `);
+
+    const fkRes = await client.query(`
+      SELECT conname
+      FROM pg_constraint
+      WHERE conrelid = 'activity_logs'::regclass
+        AND contype = 'f'
+        AND confrelid = 'tasks'::regclass
+    `);
+    const droppedConstraints = [];
+    for (const row of fkRes.rows || []) {
+      await client.query(
+        `ALTER TABLE activity_logs DROP CONSTRAINT "${row.conname.replace(/"/g, '""')}"`
+      );
+      droppedConstraints.push(row.conname);
+    }
+
+    await client.query('COMMIT');
+    return { droppedConstraints };
+  } catch (error) {
+    try {
+      await client.query('ROLLBACK');
+    } catch {
+      // Ignore rollback error
+    }
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+/**
  * Upgrade existing SQLite databases in-place so deleting a user preserves
  * task_statuses, owner_reviews, and activity_logs without cascade deletion.
  */
@@ -386,6 +752,8 @@ function migrateExistingSqliteTables(rawDb) {
   `);
 
   migrateTaskStatusesSqlite(rawDb);
+  migrateTaskAssigneesSqlite(rawDb);
+  migrateTaskDeletionSqlite(rawDb);
 
   const reviewCols = getSqliteColumnNames(rawDb, 'owner_reviews');
   if (!reviewCols.includes('reviewed_by_name')) {
@@ -578,6 +946,8 @@ export async function getDatabase() {
       const schemaSql = fs.readFileSync(schemaPath, 'utf8');
       await pool.query(schemaSql);
       await migrateTaskStatusesPostgres(pool);
+      await migrateTaskAssigneesPostgres(pool);
+      await migrateTaskDeletionPostgres(pool);
       return createPostgresAdapter(pool);
     }
 
